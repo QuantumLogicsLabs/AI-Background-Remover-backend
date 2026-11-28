@@ -36,6 +36,74 @@ async def _start_job(client, auth_headers, n_files=2, quality="fast"):
         )
     return resp
 
+async def _seed_job(upload_path: str, job_id: str = "job-x"):
+    from tests.conftest import get_memory_collection, TEST_USER_ID
+
+    col = get_memory_collection("batch_jobs")
+    await col.insert_one({
+        "job_id": job_id, "user_id": TEST_USER_ID, "quality": "fast",
+        "status": "pending", "created_at": "2026-01-01T00:00:00+00:00",
+        "files": [{
+            "original_name": "a.png", "upload_path": upload_path,
+            "output_filename": None, "status": "queued", "error": None,
+        }],
+        "total": 1, "completed": 0, "failed": 0, "error": None,
+    })
+    return col
+
+
+class TestBatchJobLifecycle:
+    async def test_crash_marks_job_error_and_publishes_job_error(self, tmp_path):
+        from unittest.mock import AsyncMock, patch
+        from tests.conftest import get_memory_collection
+
+        col = await _seed_job(str(tmp_path / "a.png"))
+        with patch("services.batch.get_collection", side_effect=get_memory_collection), \
+             patch("services.batch._run_job", side_effect=RuntimeError("boom /srv/secret")), \
+             patch("services.batch.job_events.publish", new_callable=AsyncMock) as publish:
+            from services.batch import process_batch_job
+            await process_batch_job("job-x")
+
+        doc = await col.find_one({"job_id": "job-x"})
+        assert doc["status"] == "error"
+        assert "secret" not in doc["error"]
+        assert "job_error" in [c.args[1] for c in publish.await_args_list]
+
+    async def test_file_failure_is_generic_and_source_is_deleted(self, tmp_path):
+        from unittest.mock import AsyncMock, patch
+        from tests.conftest import get_memory_collection
+
+        src = tmp_path / "a.png"
+        src.write_bytes(b"x")
+        col = await _seed_job(str(src))
+
+        with patch("services.batch.get_collection", side_effect=get_memory_collection), \
+             patch("services.batch.run_inference", side_effect=RuntimeError("/srv/models/leak")), \
+             patch("services.batch.job_events.publish", new_callable=AsyncMock):
+            from services.batch import process_batch_job
+            await process_batch_job("job-x")
+
+        doc = await col.find_one({"job_id": "job-x"})
+        assert doc["status"] == "done" and doc["failed"] == 1
+        assert "leak" not in doc["files"][0]["error"]
+        assert not src.exists()
+
+    async def test_source_is_deleted_after_success(self, tmp_path):
+        from unittest.mock import AsyncMock, patch
+        from tests.conftest import get_memory_collection
+
+        src = tmp_path / "a.png"
+        src.write_bytes(b"x")
+        await _seed_job(str(src))
+
+        with patch("services.batch.get_collection", side_effect=get_memory_collection), \
+             patch("services.batch.run_inference"), \
+             patch("services.batch.job_events.publish", new_callable=AsyncMock):
+            from services.batch import process_batch_job
+            await process_batch_job("job-x")
+
+        assert not src.exists()
+
 
 # ── Tests ─────────────────────────────────────────────────────────────────────
 
