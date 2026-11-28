@@ -267,6 +267,22 @@ async def process_batch_job(job_id: str) -> None:
         "files": files_summary,
     })
 
+    class TestGetJobErrors:
+     async def test_db_failure_returns_503_without_leaking_details(self):
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from fastapi import HTTPException
+        import services.batch as batch
+
+        broken = MagicMock()
+        broken.find_one = AsyncMock(side_effect=RuntimeError("mongodb://user:pw@host"))
+
+        with patch.object(batch, "_collection", return_value=broken):
+            with pytest.raises(HTTPException) as exc:
+                await batch.get_job("abc")
+
+        assert exc.value.status_code == 503
+        assert "mongodb" not in exc.value.detail
+
 
 def process_batch(job_id: str) -> None:
     """
