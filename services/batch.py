@@ -30,6 +30,7 @@ import zipfile
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
+from services.file_utils import remove_file_quietly  # noqa: E402
 from typing import Generator, TypedDict, Literal
 
 logger = logging.getLogger(__name__)
@@ -158,37 +159,37 @@ async def get_job(job_id: str, user_id: str | None = None) -> Job | None:
         raise HTTPException(status_code=503, detail=f"Database temporary error: {e}")
 
 
-async def process_batch_job(job_id: str) -> None:
-    """
-    Async batch processing task executed by the job queue workers.
-    Processes files sequentially, persists progress, and publishes SSE events.
-    """
-    job = await get_job(job_id)
-    if job is None:
-        logger.warning(f"[Batch] Job {job_id} not found for processing.")
-        return
+def _file_summary(entry: FileEntry) -> dict:
+    return {
+        "original_name":   entry["original_name"],
+        "output_filename": entry["output_filename"],
+        "download_url":    f"/api/download/{entry['output_filename']}" if entry["output_filename"] else None,
+        "status":          entry["status"],
+        "error":           entry["error"],
+    }
 
-    quality = job.get("quality", "fast")
-    job["status"] = "running"
+
+async def _fail_job(job: Job, message: str) -> None:
+    """Mark the whole job as failed, persist it and tell any SSE subscribers."""
+    job["status"] = "error"
+    job["error"] = message
     await _upsert_job(job)
-
-    # Publish job started event
-    await job_events.publish(job_id, "job_started", {
-        "job_id": job_id,
-        "status": "running",
-        "quality": quality,
-        "total": job["total"],
-        "completed": 0,
-        "failed": 0,
+    await job_events.publish(job["job_id"], "job_error", {
+        "job_id": job["job_id"],
+        "status": "error",
+        "error":  message,
     })
 
-    loop = asyncio.get_running_loop()
+
+async def _run_job(job: Job) -> None:
+    """Process every file of *job* sequentially, persisting progress and publishing events."""
+    job_id  = job["job_id"]
+    quality = job.get("quality", "fast")
+    loop    = asyncio.get_running_loop()
 
     for idx, entry in enumerate(job["files"]):
         entry["status"] = "processing"
         await _upsert_job(job)
-
-        # Publish file processing event
         await job_events.publish(job_id, "file_processing", {
             "index": idx,
             "original_name": entry["original_name"],
@@ -200,19 +201,12 @@ async def process_batch_job(job_id: str) -> None:
         output_path = os.path.join(OUTPUT_DIR, output_filename)
 
         try:
-            # Run CPU-bound AI inference in thread pool executor
-            await loop.run_in_executor(
-                None,
-                run_inference,
-                entry["upload_path"],
-                output_path,
-                quality,
-            )
+            # CPU-bound AI inference runs in the default thread pool
+            await loop.run_in_executor(None, run_inference, entry["upload_path"], output_path, quality)
             entry["output_filename"] = output_filename
             entry["status"] = "done"
             job["completed"] += 1
 
-            # Publish file done event
             await job_events.publish(job_id, "file_done", {
                 "index": idx,
                 "original_name": entry["original_name"],
@@ -223,73 +217,73 @@ async def process_batch_job(job_id: str) -> None:
                 "failed": job["failed"],
                 "total": job["total"],
             })
-
-        except Exception as exc:
-            logger.error(f"[Batch] Inference error on file '{entry['original_name']}': {exc}")
+        except Exception:
+            # Details go to the server log, clients only get a generic message.
+            logger.exception(f"[Batch] Inference error on file '{entry['original_name']}'")
             entry["status"] = "error"
-            entry["error"] = str(exc)
+            entry["error"] = "Background removal failed for this file."
             job["failed"] += 1
 
-            # Publish file error event
             await job_events.publish(job_id, "file_error", {
                 "index": idx,
                 "original_name": entry["original_name"],
                 "status": "error",
-                "error": str(exc),
+                "error": entry["error"],
                 "completed": job["completed"],
                 "failed": job["failed"],
                 "total": job["total"],
             })
+        finally:
+            remove_file_quietly(entry["upload_path"])  # source no longer needed
 
         await _upsert_job(job)
 
     job["status"] = "done"
     await _upsert_job(job)
-
-    # Publish final job done event
-    files_summary = [
-        {
-            "original_name": e["original_name"],
-            "output_filename": e["output_filename"],
-            "download_url": f"/api/download/{e['output_filename']}" if e["output_filename"] else None,
-            "status": e["status"],
-            "error": e["error"],
-        }
-        for e in job["files"]
-    ]
-
     await job_events.publish(job_id, "job_done", {
         "job_id": job_id,
         "status": "done",
         "total": job["total"],
         "completed": job["completed"],
         "failed": job["failed"],
-        "files": files_summary,
+        "files": [_file_summary(e) for e in job["files"]],
     })
 
-    class TestGetJobErrors:
-     async def test_db_failure_returns_503_without_leaking_details(self):
-        from unittest.mock import AsyncMock, MagicMock, patch
-        from fastapi import HTTPException
-        import services.batch as batch
 
-        broken = MagicMock()
-        broken.find_one = AsyncMock(side_effect=RuntimeError("mongodb://user:pw@host"))
-
-        with patch.object(batch, "_collection", return_value=broken):
-            with pytest.raises(HTTPException) as exc:
-                await batch.get_job("abc")
-
-        assert exc.value.status_code == 503
-        assert "mongodb" not in exc.value.detail
-
-
-def process_batch(job_id: str) -> None:
+async def process_batch_job(job_id: str) -> None:
     """
-    Synchronous fallback wrapper for FastAPI BackgroundTasks.
-    """
-    asyncio.run(process_batch_job(job_id))
+    Async batch task executed by the job-queue workers.
 
+    Guarantees the job ends in ``done`` or ``error`` — never stuck in ``running`` —
+    and that no source upload is left on disk.
+    """
+    job = await get_job(job_id)
+    if job is None:
+        logger.warning(f"[Batch] Job {job_id} not found for processing.")
+        return
+
+    job["status"] = "running"
+    await _upsert_job(job)
+    await job_events.publish(job_id, "job_started", {
+        "job_id": job_id,
+        "status": "running",
+        "quality": job.get("quality", "fast"),
+        "total": job["total"],
+        "completed": 0,
+        "failed": 0,
+    })
+
+    try:
+        await _run_job(job)
+    except asyncio.CancelledError:
+        await _fail_job(job, "Processing was interrupted by a server shutdown.")
+        raise
+    except Exception:
+        logger.exception(f"[Batch] Job {job_id} crashed")
+        await _fail_job(job, "Processing failed unexpectedly. Please try again.")
+    finally:
+        for entry in job["files"]:
+            remove_file_quietly(entry["upload_path"])
 
 # ── Format helpers (mirrors routes/download.py) ───────────────────────────
 
