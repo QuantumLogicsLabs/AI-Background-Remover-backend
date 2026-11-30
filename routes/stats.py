@@ -1,3 +1,4 @@
+import logging
 import os
 from fastapi import APIRouter, Depends, HTTPException
 from typing import Dict, Any
@@ -5,6 +6,8 @@ from typing import Dict, Any
 from models.user import UserOut
 from services.auth import get_current_user
 from services.database import get_collection
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
@@ -35,7 +38,7 @@ async def get_user_stats(current_user: UserOut = Depends(get_current_user)) -> D
         "smart_crop": 0,
         "recolor": 0,
     }
-    
+
     total_images = 0
     storage_bytes = 0
 
@@ -45,11 +48,11 @@ async def get_user_stats(current_user: UserOut = Depends(get_current_user)) -> D
             # Find all docs for this user
             cursor = collection.find({"user_id": uid}, {"_id": 0, filename_field: 1})
             docs = await cursor.to_list(length=None)
-            
+
             count = len(docs)
             operations[op_type] = count
             total_images += count
-            
+
             # Calculate storage
             for doc in docs:
                 filename = doc.get(filename_field)
@@ -59,10 +62,11 @@ async def get_user_stats(current_user: UserOut = Depends(get_current_user)) -> D
                     file_path = os.path.join(OUTPUT_DIR, safe_filename)
                     if os.path.exists(file_path):
                         storage_bytes += os.path.getsize(file_path)
-                        
-        except Exception as e:
-            # Skip if collection doesn't exist
-            pass
+
+        except Exception:
+            # Keep the dashboard working if one collection fails,
+            # but leave a trace so the problem can be found.
+            logger.warning("Could not read stats from collection '%s'", col_name, exc_info=True)
 
     return {
         "operations": operations,
